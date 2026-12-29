@@ -1,5 +1,5 @@
 <#
-.SYNOPSIS 
+.SYNOPSIS
     Manolito Engine v$($script:ENGINE_VERSION)
 .DESCRIPTION
     Motor de configuracion Windows basado en perfil JSON (WAD).
@@ -15,7 +15,8 @@ Add-Type -AssemblyName PresentationFramework
 $DOCS_MANOLITO    = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Manolito'
 $script:MANIFESTDIR  = $DOCS_MANOLITO
 $script:MANIFESTPATH = Join-Path $script:MANIFESTDIR 'manifest.json'
-$script:ENGINE_VERSION = '2.9.1'  # fallback pre-carga JSON; se sobreescribe con Manifest.Version tras Import-WAD (ver Paso2-ENGVER)
+$script:SESSIONMANIFESTPATH = Join-Path $script:MANIFESTDIR ("manifest_{0}.json" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+$script:ENGINE_VERSION = '2.9.2'  # fallback pre-carga JSON; se sobreescribe con Manifest.Version tras Import-WAD (ver Paso2-ENGVER)
 $script:UI_FIRSTRUN    = 'Ejecuta la auditoria previa antes de aplicar cambios.'
 $script:UI_READY       = 'Sistema listo. Selecciona un runlevel y confirma.'
 $script:UI_LIVECONFIRM = 'Vas a aplicar {0} cambios en este sistema. Continuar?'
@@ -187,7 +188,9 @@ function Test-PayloadGuards {
 function Test-WADSchema {
     $errors = [System.Collections.Generic.List[string]]::new()
     $payloads = $script:ctx.WADData.Payloads
-    foreach ($name in ($payloads | Get-Member -MemberType NoteProperty | Select-Object -ExpandProperty Name)) {
+    $internalFields = @('Files', 'Services', 'Tasks', 'Registry', 'RegistryKeys',
+                        'DNS', 'BCD', 'WindowsFeatures', 'ACL')  # campos internos / multi-dispatch
+    foreach ($name in ($payloads.PSObject.Properties.Name | Sort-Object)) {
         $p    = $payloads.$name
         $meta = $p._meta
         if (-not $meta) { $errors.Add("[$name] falta _meta"); continue }
@@ -204,12 +207,8 @@ function Test-WADSchema {
         foreach ($cap in @($meta.DenySystemCaps)) {
             if ($cap -and $cap -notin $script:KnownCaps) { $errors.Add("[$name] DenySystemCaps desconocido: $cap") }
         }
-        $provKeys = @($p | Get-Member -MemberType NoteProperty |
-                     Where-Object Name -ne '_meta' |
-                     Select-Object -ExpandProperty Name)
+        $provKeys = @(@($p.PSObject.Properties.Name) -ne '_meta' | Sort-Object)
         foreach ($provKey in $provKeys) {
-            $internalFields = @('Files', 'Services', 'Tasks', 'Registry', 'RegistryKeys',
-                                'DNS', 'BCD', 'WindowsFeatures', 'ACL')  # campos internos / multi-dispatch
             if ($provKey -in $internalFields) { continue }
             if (-not $script:ProviderMap.Contains($provKey)) {
                 $errors.Add("[$name] Provider desconocido: $provKey (no encontrado en ProviderMap)")
@@ -282,7 +281,9 @@ function Get-RegistrySnapshot {
         $before = (Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop).$Name
     } catch {
         if ($TrackPathExists) {
-            $before = if (-not $pathExistedBefore) { '__NEW_PATH__' } else { '__READ_ERROR__' }
+            $valueMissing = $false
+            try { $valueMissing = (Get-Item -Path $Path -ErrorAction Stop).GetValueNames() -notcontains $Name } catch {}
+            $before = if (-not $pathExistedBefore) { '__NEW_PATH__' } elseif ($valueMissing) { $null } else { '__READ_ERROR__' }
         } else {
             $before = $null
         }
@@ -434,7 +435,7 @@ function Invoke-PayloadCleanup {
     } else {
         $logs.Add('CLEAN Limpiando temporales')
         if ($script:ctx.Runtime.IsDryRun) { return Complete-ProviderContract $ctr }
-        $dirs = @($env:TEMP, $env:TMP, "$env:SystemRoot\Temp")
+        $dirs = @($env:TEMP, $env:TMP, "$env:SystemRoot\Temp") | Select-Object -Unique
         foreach ($d in $dirs) {
             Get-ChildItem $d -ErrorAction SilentlyContinue |
                 Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
@@ -447,6 +448,7 @@ function Invoke-PayloadAppxpackages {
     param($Payload, [string]$PayloadName, [switch]$IsRollback)
     $ctr = New-PayloadContract; $logs = $ctr.Logs
     $removed = [System.Collections.Generic.List[string]]::new()
+    $provisioned = $null
     $riskyPatterns  = @('StorePurchaseApp')
     $legacyPatterns = @('Wunderlist')
     [array]$_pkgs = $Payload.Packages
@@ -467,10 +469,10 @@ function Invoke-PayloadAppxpackages {
         $logs.Add("APPX Eliminando $($pkg.FriendlyName)")
         if ($script:ctx.Runtime.IsDryRun) { continue }
         try {
+            if ($null -eq $provisioned) { $provisioned = @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue) }
             Get-AppxPackage -Name $pkg.Pattern -AllUsers -ErrorAction SilentlyContinue |
                 Remove-AppxPackage -ErrorAction SilentlyContinue
-            Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue |
-                Where-Object { $_.PackageName -like $pkg.Pattern } |
+            $provisioned | Where-Object { $_.PackageName -like $pkg.Pattern } |
                 Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue
             $removed.Add($pkg.FriendlyName)
             $ctr.Changes++
@@ -526,7 +528,7 @@ function Invoke-PayloadServices {
                 WasRunning    = $wasRunning
             })
         } catch [Microsoft.PowerShell.Commands.ServiceCommandException] {
-            if ($_.Exception.Message -match 'Cannot find any service') {
+            if ($_.FullyQualifiedErrorId -match '^NoServiceFoundForGivenName') {
                 $logs.Add("SKIP SVC $name -- no existe en este OS (eliminado en 24H2 o superior)")
             } else {
                 $ctr.Success = $false; $logs.Add("ERR SVC $name : $($_.Exception.Message)")
@@ -601,15 +603,24 @@ function Invoke-PayloadRegistry {
     if ($IsRollback) {
         $data  = $RollbackEntry.Data
         $allOk = $true
-        foreach ($r in $data.Entries) {
+        $entries = @($data.Entries)
+        for ($i = $entries.Count - 1; $i -ge 0; $i--) {
+            $r = $entries[$i]
             try {
-                if ($r.Before -eq '__NEW_PATH__') {
-                    if (Test-Path $r.Path) { Remove-Item -Path $r.Path -Force -ErrorAction SilentlyContinue }
-                    Write-QLog "[ROLLBACK DEL] Registry $($r.Path) eliminado (creado por Manolito)"
+                if ($null -eq $r.Before -or $r.Before -eq '__NEW_PATH__') {
+                    if (-not (Test-Path $r.Path)) { continue }
+                    if ((Get-Item -Path $r.Path -ErrorAction Stop).GetValueNames() -contains $r.Name) {
+                        Remove-ItemProperty -Path $r.Path -Name $r.Name -ErrorAction Stop
+                    }
+                    if ($r.Before -eq '__NEW_PATH__') {
+                        $key = Get-Item -Path $r.Path -ErrorAction Stop
+                        if ($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0) {
+                            Remove-Item -Path $r.Path -Force -ErrorAction Stop
+                            Write-QLog "[ROLLBACK DEL] Registry $($r.Path) eliminado (creado por Manolito)"
+                        }
+                    }
                 } elseif ($r.Before -eq '__READ_ERROR__') { Write-QLog "[ROLLBACK SKIP] Registry $($r.Path)\$($r.Name) -- valor previo no pudo leerse, omitido" }
-                elseif ($null -eq $r.Before) {
-                    Remove-ItemProperty -Path $r.Path -Name $r.Name -ErrorAction Stop
-                } else {
+                else {
                     Set-ItemProperty -Path $r.Path -Name $r.Name -Value $r.Before -Type $r.Type -Force -ErrorAction Stop
                 }
             } catch { $allOk = $false; Write-QLog "[ROLLBACK]   ERR Registry $($r.Path)\$($r.Name): $_" }
@@ -962,7 +973,10 @@ function Invoke-PayloadActiveSetup {
         foreach ($p in $paths) {
             if (Test-Path $p) {
                 $keyData = $null
-                try { $keyData = Get-ItemProperty -Path $p -ErrorAction Stop } catch {}
+                try {
+                    $keyData = Get-ItemProperty -Path $p -ErrorAction Stop |
+                               Select-Object -Property * -ExcludeProperty PSPath, PSParentPath, PSChildName, PSDrive, PSProvider
+                } catch {}
                 Remove-Item -Path $p -Recurse -Force -ErrorAction SilentlyContinue
                 $ctr.Changes++
                 $rbEntries.Add(@{
@@ -1007,7 +1021,7 @@ function Invoke-PayloadHosts {
     if ($script:ctx.Runtime.IsDryRun) { return Complete-ProviderContract $ctr }
     $hostsPath = "$env:SystemRoot\System32\drivers\etc\hosts"
     try {
-        $existing = Get-Content $hostsPath -ErrorAction Stop
+        $existing = [string[]](Get-Content $hostsPath -ErrorAction Stop)   # sin PSDrive/PSProvider: evita inflar el manifest
         $script:ctx.Tracking.Backups.Hosts = $existing   # usar propiedad Hosts fija (no $PayloadName dinamico -- PSCustomObject no admite propiedades dinamicas)
         $seen    = [System.Collections.Generic.HashSet[string]]::new()
         $deduped = 0
@@ -1982,7 +1996,7 @@ function Invoke-PayloadBlueHammer {
             $aclResult = Invoke-PayloadACL -Payload $aclPayload -PayloadName $PayloadName
             if ($aclResult.Logs) { $logs.AddRange([string[]]$aclResult.Logs) }
             if ($null -ne $aclResult.Changes) { $ctr.Changes += [int]$aclResult.Changes }
-            if ($aclResult.PSObject.Properties['Success'] -and -not $aclResult.Success) {
+            if ($null -ne $aclResult.Success -and -not $aclResult.Success) {
                 $ctr.Success = $false
                 if (-not $continueOnErr) { break }
             }
@@ -2051,7 +2065,7 @@ function Invoke-Payload {
             if ($res) {
                 if ($null -ne $res.Changes) { $moduleResult.Changes += [int]$res.Changes }
                 if ($res.Logs)              { $moduleResult.Logs.AddRange([string[]]$res.Logs) }
-                if ($res.PSObject.Properties['Success'] -and -not $res.Success) { $moduleResult.Success = $false }
+                if ($null -ne $res.Success -and -not $res.Success) { $moduleResult.Success = $false }
             }
         }
     } else {
@@ -2076,7 +2090,7 @@ function Invoke-Payload {
             if ($res) {
                 if ($null -ne $res.Changes) { $moduleResult.Changes += [int]$res.Changes }
                 if ($res.Logs)              { $moduleResult.Logs.AddRange([string[]]$res.Logs) }
-                if ($res.PSObject.Properties['Success'] -and -not $res.Success) { $moduleResult.Success = $false }
+                if ($null -ne $res.Success -and -not $res.Success) { $moduleResult.Success = $false }
             }
         }
     }
@@ -2126,7 +2140,8 @@ function Import-ManifestToContext {
     $script:ctx.Tracking.Backups.Hosts           = $m.BackupHosts
     $script:ctx.Tracking.RegDiff.Clear()
     if ($m.RegDiff) { $script:ctx.Tracking.RegDiff.AddRange($m.RegDiff) }
-    $script:ctx.Tracking.RollbackStack = [System.Collections.Concurrent.ConcurrentStack[hashtable]]::new()
+    if (-not $script:ctx.Runtime.IsManifestRestore) { $script:sessionRollbackStack = $script:ctx.Tracking.RollbackStack }
+    $script:ctx.Tracking.RollbackStack = [System.Collections.Concurrent.ConcurrentStack[object]]::new()
     if ($m.PSObject.Properties['RollbackStack'] -and $m.RollbackStack) {
         $stackItems = @($m.RollbackStack)
         for ($ri = $stackItems.Count - 1; $ri -ge 0; $ri--) {
@@ -2137,12 +2152,6 @@ function Import-ManifestToContext {
     $script:ctx.Runtime.IsManifestRestore = $true
     $plan = [System.Collections.Generic.List[string]]::new()
     $candidateSources = @()
-    if ($m.Summary.PSObject.Properties['PayloadsExecuted'] -and $m.Summary.PayloadsExecuted) {
-        $candidateSources += @($m.Summary.PayloadsExecuted)
-    }
-    if ($m.PSObject.Properties['AppliedPayloads'] -and $m.AppliedPayloads) {
-        $candidateSources += @($m.AppliedPayloads)
-    }
     if ($m.PSObject.Properties['RollbackStack'] -and $m.RollbackStack) {
         $candidateSources += @($m.RollbackStack | ForEach-Object { $_.PayloadName } | Where-Object { $_ })
     }
@@ -2183,6 +2192,13 @@ function Import-ManifestToContext {
     Write-QLog "[OK]  Manifest cargado -- $($dedupPlan.Count) payloads desde manifest restore"
     return @{ Plan = $dedupPlan; UIItems = $uiItems }
 }
+function Exit-ManifestRestore {
+    if (-not $script:ctx.Runtime.IsManifestRestore) { return }
+    if ($null -ne $script:sessionRollbackStack) { $script:ctx.Tracking.RollbackStack = $script:sessionRollbackStack }
+    $script:sessionRollbackStack = $null
+    $script:ctx.Runtime.IsRollback        = $false
+    $script:ctx.Runtime.IsManifestRestore = $false
+}
 function Save-ManifestEntry {
     param([string]$PayloadName)
     $mutex = [System.Threading.Mutex]::new($false, 'Global\ManolitoManifestMutex')
@@ -2196,8 +2212,10 @@ function Save-ManifestEntry {
         if (-not (Test-Path $script:MANIFESTDIR)) { New-Item -Path $script:MANIFESTDIR -ItemType Directory -Force | Out-Null }
         $mf = if (Test-Path $script:MANIFESTPATH) { Get-Content $script:MANIFESTPATH -Raw | ConvertFrom-Json }
               else { [PSCustomObject]@{ AppliedPayloads = @() } }
-        if ($mf.AppliedPayloads -notcontains $PayloadName) { $mf.AppliedPayloads += $PayloadName }
-        $mf | ConvertTo-Json -Depth 5 | Set-Content $script:MANIFESTPATH -Encoding UTF8
+        if ($mf.AppliedPayloads -notcontains $PayloadName) {
+            $mf.AppliedPayloads += $PayloadName
+            $mf | ConvertTo-Json -Depth 15 | Set-Content $script:MANIFESTPATH -Encoding UTF8
+        }
     } finally {
         if ($acquired) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
@@ -2215,17 +2233,7 @@ function Save-FullManifest {
         $bcdBackup  = @{}
         $wfBackup   = @{}
         $asBackup   = @{}
-        $stackSnap  = [System.Collections.Generic.List[object]]::new()
-        $item = $null
-        try {
-            while ($script:ctx.Tracking.RollbackStack.TryPop([ref]$item)) { $stackSnap.Add($item) }
-        } finally {
-            if ($stackSnap.Count -gt 0) {
-                foreach ($ri in $stackSnap[($stackSnap.Count - 1)..0]) {  # FIX S14-P0b: guard Count=0 evita rango invalido (-1)..0
-                    $script:ctx.Tracking.RollbackStack.Push($ri)
-                }
-            }
-        }
+        $stackSnap  = @($script:ctx.Tracking.RollbackStack.ToArray())
         foreach ($entry in $stackSnap) {
             switch ($entry.ProviderKey) {
                 'Services'     {
@@ -2261,7 +2269,8 @@ function Save-FullManifest {
         }
         $manifest = [PSCustomObject]@{
             EngineVersion         = $script:ctx.WADData.Manifest.Version
-            SchemaVersion         = '2.9.1'
+            SchemaVersion         = '2.9.2'
+            SessionFile           = Split-Path $script:SESSIONMANIFESTPATH -Leaf
             Timestamp             = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
             Runlevel              = $RunlevelName
             Summary               = [PSCustomObject]@{
@@ -2289,7 +2298,21 @@ function Save-FullManifest {
             if (-not $manifestAcquired) {
                 Write-QLog "[MANIFEST WARN] Save-FullManifest timeout mutex -- manifest no guardado en este ciclo"
             } else {
-                $manifest | ConvertTo-Json -Depth 15 | Set-Content $script:MANIFESTPATH -Encoding UTF8
+                if (Test-Path $script:MANIFESTPATH) {
+                    $prev = $null
+                    try { $prev = Get-Content $script:MANIFESTPATH -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
+                    if ($null -eq $prev -or (-not $prev.SessionFile -and $prev.RollbackStack)) {
+                        $legacyPath = Join-Path $script:MANIFESTDIR ("manifest_previo_{0}.json" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+                        Copy-Item $script:MANIFESTPATH $legacyPath -ErrorAction Stop
+                        Write-QLog "[MANIFEST] Historial anterior conservado en $legacyPath"
+                    }
+                    if ($prev -and $prev.AppliedPayloads) {
+                        $manifest.AppliedPayloads = @(@($prev.AppliedPayloads) + $manifest.AppliedPayloads | Select-Object -Unique)
+                    }
+                }
+                $json = $manifest | ConvertTo-Json -Depth 15
+                if ($stackSnap.Count -gt 0) { $json | Set-Content $script:SESSIONMANIFESTPATH -Encoding UTF8 }
+                $json | Set-Content $script:MANIFESTPATH -Encoding UTF8
                 Write-QLog "[MANIFEST] Guardado en $script:MANIFESTPATH ($($script:ctx.Tracking.PayloadsExecuted.Count) payloads)"
             }
         } finally {
@@ -2676,7 +2699,7 @@ function Build-ExecutionPlan {
 [xml]$script:XAML = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Manolito v2.9.1" Height="820" Width="1000" WindowStyle="None" AllowsTransparency="True"
+        Title="Manolito v2.9.2" Height="865" Width="1000" WindowStyle="None" AllowsTransparency="True"
         WindowStartupLocation="CenterScreen" FontFamily="Consolas">
     <Window.Background>
         <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
@@ -2708,14 +2731,14 @@ function Build-ExecutionPlan {
             
             <StackPanel Grid.Row="1" HorizontalAlignment="Center" Margin="0,0,0,10">
                 <TextBlock TextAlignment="Center" Margin="0,0,0,4" Foreground="#444444" Effect="{x:Null}">----------------------------------------------------------------------</TextBlock>
-                <TextBlock TextAlignment="Center" FontWeight="Bold">. . .  Xciter  . . . P R E S E N T A . . .  [ MANOLITO v2.9.1 ]</TextBlock>
+                <TextBlock TextAlignment="Center" FontWeight="Bold">. . .  Xciter  . . . P R E S E N T A . . .  [ MANOLITO v2.9.2 ]</TextBlock>
             </StackPanel>
             
             <Grid Grid.Row="2" Margin="0,0,0,10">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="1.5*"/><ColumnDefinition Width="1.1*"/><ColumnDefinition Width="1.8*"/></Grid.ColumnDefinitions>
                 <Border Grid.Column="0"><StackPanel>
                     <TextBlock Text="[ PERFIL DE SISTEMA ]" FontWeight="Bold" Margin="0,0,0,15"/>
-                    <TextBlock Margin="0,4"><Run Text="Motor DB   : " Foreground="#555555"/><Run Text="v2.9.1" Foreground="#FFB000"/></TextBlock>
+                    <TextBlock Margin="0,4"><Run Text="Motor DB   : " Foreground="#555555"/><Run Text="v2.9.2" Foreground="#FFB000"/></TextBlock>
                     <TextBlock Margin="0,4"><Run Text="Backend    : " Foreground="#555555"/><Run Text="Modular Async" Foreground="#00FFFF"/></TextBlock>
                     <TextBlock Margin="0,4"><Run Text="OS Build  " Foreground="#555555"/><Run x:Name="TxtOSVersion" Text="--" Foreground="#00FF99"/></TextBlock>
                     
@@ -2766,42 +2789,60 @@ function Build-ExecutionPlan {
                              xml:space="preserve" 
                              FontSize="12"
                              TextOptions.TextFormattingMode="Display"
-                             TextOptions.TextRenderingMode="Aliased">Inicializando Manolito Engine v2.9.1...</TextBox>
+                             TextOptions.TextRenderingMode="Aliased">Inicializando Manolito Engine v2.9.2...</TextBox>
                 </ScrollViewer>
             </Border>
             
             <Grid Grid.Row="4" Margin="5,5,5,0">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                <StackPanel Grid.Column="0" VerticalAlignment="Center" Orientation="Horizontal">
-                    <StackPanel VerticalAlignment="Center">
-                        <TextBlock Name="TxtStatus" Text="ESPERANDO ORDENES..." Foreground="#FFB000"/>
-                        <ProgressBar Name="PrgBar" Height="3" Width="200" Background="#111" Foreground="#FF2079" BorderThickness="0" Margin="0,5,0,0" HorizontalAlignment="Left"/>
-                        <TextBlock Name="TxtProgress" Text="0%" FontSize="10" Foreground="#555" Margin="0,2,0,0"/>
-                    </StackPanel>
-                    <StackPanel Orientation="Horizontal" Margin="15,0,0,0" VerticalAlignment="Center">
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <Grid Grid.Row="0" Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                    <TextBlock Name="TxtStatus" Grid.Row="0" Grid.Column="0" Text="ESPERANDO ORDENES..." Foreground="#FFB000" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                    <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal" Margin="15,0,0,0" VerticalAlignment="Center">
+                        <TextBlock x:Name="TxtRebootBadge" Text="[ REINICIO REQ. ]" Foreground="#FF4500" FontWeight="Bold" Visibility="Collapsed" VerticalAlignment="Center" Margin="0,0,12,0"/>
                         <Label Content="OK:" Foreground="#888888" FontSize="11" VerticalAlignment="Center"/>
                         <TextBlock x:Name="TxtStepsOk" Text="0" Foreground="#00FF99" FontSize="13" FontWeight="Bold" VerticalAlignment="Center" Margin="5,0,10,0"/>
                         <Label Content="FAIL:" Foreground="#888888" FontSize="11" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="TxtStepsFail" Text="0" Foreground="#FF2222" FontSize="13" FontWeight="Bold" VerticalAlignment="Center" Margin="5,0"/>
+                        <TextBlock x:Name="TxtStepsFail" Text="0" Foreground="#FF2222" FontSize="13" FontWeight="Bold" VerticalAlignment="Center" Margin="5,0,0,0"/>
                     </StackPanel>
-                </StackPanel>
-                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Button x:Name="BtnClearLog" Content="LIMPIAR" Foreground="#AAAAAA" BorderBrush="#AAAAAA" ToolTip="Limpiar Consola" Margin="5,0"/>
-                    <Button x:Name="BtnAudit" Content="AUDITAR PC" Foreground="#FFAA00" BorderBrush="#FFAA00" Margin="5,0"/>
-                    <Button x:Name="BtnReport" Foreground="#00FFFF" BorderBrush="#00FFFF" Margin="5,0"><Button.Content><StackPanel Orientation="Horizontal"><TextBlock Text="&#x1F4C1;" Margin="0,0,3,0" VerticalAlignment="Center"/><TextBlock Text="Logs" VerticalAlignment="Center"/></StackPanel></Button.Content></Button>
-                    <Button x:Name="BtnLoadProfile" Content="OPEN MIX" Foreground="#FFB000" BorderBrush="#FFB000" Margin="5,0" ToolTip="Aplica una seleccion de payloads (mix) guardada previamente sobre el plan ya cargado en pantalla"/>
-                    <Button x:Name="BtnSaveProfile" Content="SAVE MIX" Foreground="#00FFFF" BorderBrush="#00FFFF" Margin="5,0" ToolTip="Guarda que payloads tienes marcados ahora mismo (mix), para reaplicar la misma seleccion en el futuro"/>
-                    <Button x:Name="BtnLoadManifest" Content="RESTAURAR" Foreground="#BF00FF" BorderBrush="#BF00FF" Margin="5,0"/>
-                    <Button x:Name="BtnRollback" Content="ROLLBACK" Foreground="#FF6600" BorderBrush="#FF6600" Margin="5,0" ToolTip="Revierte los cambios aplicados en esta sesion usando el RollbackStack"/>
-                    <Button x:Name="btnExit" Content="SALIR" Foreground="#39FF14" BorderBrush="#39FF14" Margin="5,0"/>
-                    
-                    <TextBlock x:Name="TxtRebootBadge" Text="[ REINICIO REQ. ]" Foreground="#FF4500" FontWeight="Bold" Visibility="Collapsed" VerticalAlignment="Center" Margin="8,0"/>
-                    <Button x:Name="BtnExecute" Content="INICIAR" Margin="16,0,0,0" Background="#FF2079" Foreground="#08001A" BorderBrush="#FF2079" BorderThickness="0">
+                    <ProgressBar Name="PrgBar" Grid.Row="1" Grid.ColumnSpan="2" Height="3" Background="#111" Foreground="#FF2079" BorderThickness="0" Margin="0,2,0,0" HorizontalAlignment="Stretch"/>
+                    <TextBlock Name="TxtProgress" Grid.Row="2" Grid.Column="0" Text="0%" FontSize="10" Foreground="#555" Margin="0,2,0,0"/>
+                </Grid>
+                <Grid Grid.Row="1">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Button x:Name="BtnClearLog" Grid.Column="0" Content="LIMPIAR" Foreground="#AAAAAA" BorderBrush="#AAAAAA" ToolTip="Limpiar Consola" Margin="0"/>
+                    <Button x:Name="BtnAudit" Grid.Column="2" Content="AUDITAR PC" Foreground="#FFAA00" BorderBrush="#FFAA00" Margin="0"/>
+                    <Button x:Name="BtnReport" Grid.Column="4" Foreground="#00FFFF" BorderBrush="#00FFFF" Margin="0"><Button.Content><StackPanel Orientation="Horizontal"><TextBlock Text="&#x1F4C1;" Margin="0,0,3,0" VerticalAlignment="Center"/><TextBlock Text="Logs" VerticalAlignment="Center"/></StackPanel></Button.Content></Button>
+                    <Button x:Name="BtnLoadProfile" Grid.Column="6" Content="OPEN MIX" Foreground="#FFB000" BorderBrush="#FFB000" Margin="0" ToolTip="Aplica una seleccion de payloads (mix) guardada previamente sobre el plan ya cargado en pantalla"/>
+                    <Button x:Name="BtnSaveProfile" Grid.Column="8" Content="SAVE MIX" Foreground="#00FFFF" BorderBrush="#00FFFF" Margin="0" ToolTip="Guarda que payloads tienes marcados ahora mismo (mix), para reaplicar la misma seleccion en el futuro"/>
+                    <Button x:Name="BtnLoadManifest" Grid.Column="10" Content="RESTAURAR" Foreground="#BF00FF" BorderBrush="#BF00FF" Margin="0"/>
+                    <Button x:Name="BtnRollback" Grid.Column="12" Content="ROLLBACK" Foreground="#FF6600" BorderBrush="#FF6600" Margin="0" ToolTip="Revierte los cambios aplicados en esta sesion usando el RollbackStack"/>
+                    <Button x:Name="btnExit" Grid.Column="14" Content="SALIR" Foreground="#39FF14" BorderBrush="#39FF14" Margin="0"/>
+                    <Button x:Name="BtnExecute" Grid.Column="16" Content="INICIAR" Margin="0" Background="#FF2079" Foreground="#08001A" BorderBrush="#FF2079" BorderThickness="0">
                         <Button.Effect>
                             <DropShadowEffect Color="#FF2079" BlurRadius="10" ShadowDepth="0" Opacity="0.8"/>
                         </Button.Effect>
                     </Button>
-                </StackPanel>
+                </Grid>
             </Grid>
         </Grid>
     </Border>
@@ -2812,6 +2853,7 @@ function Invoke-LoadPlan {
     param([string]$Runlevel)
     if (-not $Runlevel -or $Runlevel -eq '-- Selecciona perfil --') { & $setStatus 'Selecciona un runlevel'; return }
         Write-UIBeep 'check'
+        Exit-ManifestRestore
         $lv = $Runlevel  # FIX S13-001: usar el parametro saneado; no releer SelectedItem con el display label
         if (-not $lv) { & $setStatus 'Selecciona un runlevel'; return }
         try {
@@ -3118,7 +3160,7 @@ function Show-MainWindow {
         if ($script:uiAutoScroll -ne $false) { $txtLog.ScrollToEnd() }
         if ($script:ManolitoTranscriptPath) {
             try {
-                Add-Content -Path $script:ManolitoTranscriptPath -Value $msg -Encoding UTF8
+                [System.IO.File]::AppendAllText($script:ManolitoTranscriptPath, $msg + [Environment]::NewLine, [System.Text.Encoding]::UTF8)
             } catch {}
         }
     }
@@ -3176,8 +3218,8 @@ function Show-MainWindow {
                     try { $script:uiRunspaceJob.RS.Close(); $script:uiRunspaceJob.RS.Dispose() } catch {}
                     $script:uiRunspaceJob = $null
                 }
-                $stepsOk   = ($script:ctx.Results.Modules | Where-Object { $_.Success -eq $true  }).Count
-                $stepsFail = ($script:ctx.Results.Modules | Where-Object { $_.Success -eq $false }).Count
+                $stepsOk   = @($script:ctx.Results.Modules | Where-Object { $_.Success -eq $true  }).Count
+                $stepsFail = @($script:ctx.Results.Modules | Where-Object { $_.Success -eq $false }).Count
                 $window.FindName('TxtStepsOk').Text   = "$stepsOk"
                 $window.FindName('TxtStepsFail').Text = "$stepsFail"
                 if ($script:ctx.State.PendingReboot) {
@@ -3295,6 +3337,80 @@ function Show-MainWindow {
         } catch { & $appendLog "[MIX] Error al cargar: $($_.Exception.Message)" }
     })
     $cboRunlevel.Add_SelectionChanged({ Invoke-LoadPlan -Runlevel $cboRunlevel.SelectedValue })
+    $startRollback = {
+        param([int]$cnt, [string[]]$OnlyPayloads)
+        $msg = [string]::Format($script:UI_ROLLBACK, $cnt)
+        $r   = [System.Windows.MessageBox]::Show($msg, 'Manolito Engine', [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
+        if ($r -ne 'Yes') { return }
+        & $appendLog '[ROLLBACK] Iniciando reversion asincrona...'
+        $script:ctx.Runtime.IsDryRun   = $chkDryRun.IsChecked
+        $script:ctx.Runtime.IsRollback = $true
+        $script:uiBusy = $true
+        $btnRun.IsEnabled = $false
+        & $setStatus 'Rollback en curso...'
+        Ensure-WorkerISS
+        $script:rbRS = [runspacefactory]::CreateRunspace($script:workerISS)
+        $script:rbRS.ApartmentState = 'STA'
+        $script:rbRS.Open()
+        $script:rbRS.SessionStateProxy.SetVariable('ctx',           $script:ctx)
+        $script:rbRS.SessionStateProxy.SetVariable('PayloadMap',    $script:PayloadMap)
+        $script:rbRS.SessionStateProxy.SetVariable('ProviderMap',   $script:ProviderMap)
+        $script:rbRS.SessionStateProxy.SetVariable('SystemCaps',    $script:SystemCaps)
+        $script:rbRS.SessionStateProxy.SetVariable('Config',        $script:Config)
+        $script:rbRS.SessionStateProxy.SetVariable('wingetBlocked', $script:wingetBlocked)
+        $script:rbRS.SessionStateProxy.SetVariable('OnlyPayloads',  $OnlyPayloads)
+        $script:rbWorker = [System.Management.Automation.PowerShell]::Create()
+        $script:rbWorker.Runspace = $script:rbRS
+        [void]$script:rbWorker.AddScript({
+            param($ctx)
+            $script:ctx           = $ctx
+            $script:PayloadMap    = $PayloadMap
+            $script:ProviderMap   = $ProviderMap
+            $script:SystemCaps    = $SystemCaps
+            $script:Config        = $Config
+            $script:wingetBlocked = $wingetBlocked
+            $ok = $true
+            try {
+                Invoke-RollbackSession -OnlyPayloads $OnlyPayloads
+            } catch {
+                $ok = $false
+                $ctx.LogQueue.Enqueue("LOG:[ERR-RB] $_")
+            }
+            if ($ok) { $ctx.LogQueue.Enqueue('DONE:ROLLBACK_OK'); return 'ROLLBACK_OK' }
+            else     { $ctx.LogQueue.Enqueue('DONE:ROLLBACK_FAIL'); return 'ROLLBACK_FAIL' }
+        }).AddArgument($script:ctx)
+        $script:rbAsync = $script:rbWorker.BeginInvoke()
+        $script:rbTimer = [System.Windows.Threading.DispatcherTimer]::new()
+        $script:rbTimer.Interval = [timespan]::FromMilliseconds(200)
+        $script:rbTimer.Add_Tick({
+            if ($script:rbAsync.IsCompleted) {
+                $script:rbTimer.Stop()
+                $rbOutput = $null
+                try { $rbOutput = $script:rbWorker.EndInvoke($script:rbAsync) } catch {}
+                $script:rbWorker.Dispose()
+                try { $script:rbRS.Close(); $script:rbRS.Dispose() } catch {}
+                $script:uiBusy = $false
+                $btnRun.IsEnabled = $true
+                $script:ctx.Runtime.IsRollback = $false
+                if ($script:ctx.Runtime.IsManifestRestore -and -not $script:ctx.Runtime.IsDryRun) {
+                    Exit-ManifestRestore
+                    $script:uiPlanResult     = $null
+                    $icPayloads.ItemsSource  = $null
+                    $cboRunlevel.SelectedIndex = 0
+                    $txtPlanHdr.Text         = '[ SELECCIONE UN PERFIL ]'
+                }
+                $rbFailed = ($null -eq $rbOutput) -or ($rbOutput -contains 'ROLLBACK_FAIL') -or (-not ($rbOutput -contains 'ROLLBACK_OK'))
+                if ($rbFailed) {
+                    & $setStatus 'Rollback finalizado con errores'
+                    & $appendLog '[ROLLBACK] Reversion finalizada con errores'
+                } else {
+                    & $setStatus 'Rollback completado'
+                    & $appendLog '[ROLLBACK] Reversion completada'
+                }
+            }
+        })
+        $script:rbTimer.Start()
+    }
     $btnRun.Add_Click({
         if ($script:uiBusy) { return }
         Write-UIBeep 'action'
@@ -3305,6 +3421,16 @@ function Show-MainWindow {
                     Select-Object -ExpandProperty Name
         if (-not $selected -or @($selected).Count -eq 0) {
             & $setStatus 'Sin payloads seleccionados'; return
+        }
+        if ($script:ctx.Runtime.IsManifestRestore) {
+            & $startRollback -cnt @($selected).Count -OnlyPayloads @($selected)
+            return
+        }
+        if ($cboRunlevel.SelectedValue -eq 'Rollback') {
+            $inStack = @($script:ctx.Tracking.RollbackStack.ToArray() | ForEach-Object { $_.PayloadName } | Where-Object { $_ -in $selected } | Select-Object -Unique)
+            if ($inStack.Count -eq 0) { & $setStatus 'Sin payloads aplicados en esta sesion'; return }
+            & $startRollback -cnt $inStack.Count -OnlyPayloads $inStack
+            return
         }
         $planSource = if ($script:uiPlanResult -and $script:uiPlanResult.Plan) {
             $script:uiPlanResult.Plan
@@ -3352,71 +3478,12 @@ function Show-MainWindow {
     $btnRollback.Add_Click({
         if ($script:uiBusy) { return }
         Write-UIBeep 'action'
+        if ($script:ctx.Runtime.IsManifestRestore) { & $setStatus 'Manifest cargado: pulsa INICIAR para restaurar'; return }
         $cnt    = $script:ctx.Tracking.AppliedPayloads.Count
         $rbCnt  = $script:ctx.Tracking.RollbackStack.Count
         if ($cnt -eq 0 -and $rbCnt -eq 0) { & $setStatus 'Sin payloads aplicados en esta sesion'; return }
         $cnt = [math]::Max($cnt, $rbCnt)
-        $msg = [string]::Format($script:UI_ROLLBACK, $cnt)
-        $r   = [System.Windows.MessageBox]::Show($msg, 'Manolito Engine', [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
-        if ($r -ne 'Yes') { return }
-        & $appendLog '[ROLLBACK] Iniciando reversion asincrona...'
-        $script:ctx.Runtime.IsDryRun   = $chkDryRun.IsChecked
-        $script:ctx.Runtime.IsRollback = $true
-        $script:uiBusy = $true
-        & $setStatus 'Rollback en curso...'
-        Ensure-WorkerISS
-        $rbRS = [runspacefactory]::CreateRunspace($script:workerISS)
-        $rbRS.ApartmentState = 'STA'
-        $rbRS.Open()
-        $rbRS.SessionStateProxy.SetVariable('ctx',           $script:ctx)
-        $rbRS.SessionStateProxy.SetVariable('PayloadMap',    $script:PayloadMap)
-        $rbRS.SessionStateProxy.SetVariable('ProviderMap',   $script:ProviderMap)
-        $rbRS.SessionStateProxy.SetVariable('SystemCaps',    $script:SystemCaps)
-        $rbRS.SessionStateProxy.SetVariable('Config',        $script:Config)
-        $rbRS.SessionStateProxy.SetVariable('wingetBlocked', $script:wingetBlocked)
-        $rbWorker = [System.Management.Automation.PowerShell]::Create()
-        $rbWorker.Runspace = $rbRS
-        [void]$rbWorker.AddScript({
-            param($ctx)
-            $script:ctx           = $ctx
-            $script:PayloadMap    = $PayloadMap
-            $script:ProviderMap   = $ProviderMap
-            $script:SystemCaps    = $SystemCaps
-            $script:Config        = $Config
-            $script:wingetBlocked = $wingetBlocked
-            $ok = $true
-            try {
-                Invoke-RollbackSession
-            } catch {
-                $ok = $false
-                $ctx.LogQueue.Enqueue("LOG:[ERR-RB] $_")
-            }
-            if ($ok) { $ctx.LogQueue.Enqueue('DONE:ROLLBACK_OK'); return 'ROLLBACK_OK' }
-            else     { $ctx.LogQueue.Enqueue('DONE:ROLLBACK_FAIL'); return 'ROLLBACK_FAIL' }
-        }).AddArgument($script:ctx)
-        $rbAsync = $rbWorker.BeginInvoke()
-        $rbTimer = [System.Windows.Threading.DispatcherTimer]::new()
-        $rbTimer.Interval = [timespan]::FromMilliseconds(200)
-        $rbTimer.Add_Tick({
-            if ($rbAsync.IsCompleted) {
-                $rbTimer.Stop()
-                $rbOutput = $null
-                try { $rbOutput = $rbWorker.EndInvoke($rbAsync) } catch {}
-                $rbWorker.Dispose()
-                try { $rbRS.Close(); $rbRS.Dispose() } catch {}
-                $script:uiBusy = $false
-                $script:ctx.Runtime.IsRollback = $false
-                $rbFailed = ($null -eq $rbOutput) -or ($rbOutput -contains 'ROLLBACK_FAIL') -or (-not ($rbOutput -contains 'ROLLBACK_OK'))
-                if ($rbFailed) {
-                    & $setStatus 'Rollback finalizado con errores'
-                    & $appendLog '[ROLLBACK] Reversion finalizada con errores'
-                } else {
-                    & $setStatus 'Rollback completado'
-                    & $appendLog '[ROLLBACK] Reversion completada'
-                }
-            }
-        })
-        $rbTimer.Start()
+        & $startRollback -cnt $cnt
     })
     $btnAudit.Add_Click({
         if ($script:uiBusy) { return }
@@ -3460,18 +3527,22 @@ function Show-MainWindow {
                 if ($uiItemList -and $uiItemList.Count -gt 0) {
                     $icPayloads.ItemsSource = @($uiItemList)
                 }
+                $cboRunlevel.SelectedIndex = 0
+                $txtPlanHdr.Text = "Manifest: $($mData.Timestamp)  |  $($planList.Count) payload(s)"
                 $script:uiPlanResult = $planList
                 & $appendLog "[MANIFEST] Plan restaurado: $($planList.Count) payloads -- listo para RUN"
                 & $setStatus "Manifest cargado -- $($planList.Count) acciones listas"
                 [System.Windows.MessageBox]::Show(
-                    "Manifest cargado correctamente.`n$($planList.Count) acciones listas.`nRevisa el panel y pulsa RUN en modo LIVE para aplicar.",
+                    "Manifest cargado correctamente.`n$($planList.Count) acciones listas.`nRevisa el panel y pulsa INICIAR en modo LIVE para restaurar.",
                     'Manifest OK', [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information) | Out-Null
             } else {
                 & $appendLog "[MANIFEST] ERR: Import-ManifestToContext devolvio vacio"
+                Exit-ManifestRestore
                 [System.Windows.MessageBox]::Show("Error al procesar el manifest. Revisa la consola.",'Error Manifest',[System.Windows.MessageBoxButton]::OK,[System.Windows.MessageBoxImage]::Warning) | Out-Null
             }
         } catch {
             & $appendLog "[MANIFEST] EXCEPCION: $($_.Exception.Message)"
+            Exit-ManifestRestore
             [System.Windows.MessageBox]::Show("Excepcion: $($_.Exception.Message)",'Error',
                 [System.Windows.MessageBoxButton]::OK,[System.Windows.MessageBoxImage]::Error) | Out-Null
         }
@@ -3718,6 +3789,10 @@ function Get-SystemCaps {
     } catch { Write-Debug "Get-SystemCaps WMI/CIM: $($_.Exception.Message)" }
     $caps.HasPrinter = $false
     try { $caps.HasPrinter = (Get-WmiSafe -Class Win32_Printer -TimeoutSec 3) -ne $null } catch { Write-Debug "Get-SystemCaps WMI/CIM: $($_.Exception.Message)" }
+    if ($null -ne $script:wmiRunspace) {
+        try { $script:wmiRunspace.Dispose() } catch {}
+        $script:wmiRunspace = $null   # Get-WmiRunspace lo recrea si vuelve a hacer falta
+    }
     $caps.HasOffice = Test-Path 'HKCU:\Software\Microsoft\Office\16.0'
     $caps.HasOneDrive = Test-Path "$env:LOCALAPPDATA\Microsoft\OneDrive\OneDrive.exe"
     $caps.CanUseWinget = (Get-Command winget -ErrorAction SilentlyContinue) -ne $null
@@ -3735,8 +3810,9 @@ function Get-SystemCaps {
                        'HKLM:\SYSTEM\CurrentControlSet\Enum\DISPLAY',
                        'HKLM:\SYSTEM\CurrentControlSet\Enum\USB')
         $devEnum = $enumRoots | Where-Object { Test-Path $_ } |
-                   ForEach-Object { Get-ChildItem $_ -Recurse -Depth 3 -ErrorAction SilentlyContinue } |
-                   Where-Object { $_.PSChildName -eq 'Device Parameters' }
+                   ForEach-Object { Get-ChildItem $_ -Recurse -Depth 2 -ErrorAction SilentlyContinue } |
+                   Where-Object { $_.PSChildName -eq 'Device Parameters' } |
+                   Select-Object -Property PSPath
         foreach ($dev in $devEnum) {
             $intPath = Join-Path $dev.PSPath 'Interrupt Management'
             if (Test-Path $intPath) {
@@ -3811,7 +3887,7 @@ function Confirm-ExecutionPlan {
     $plan    = $PlanResult.Plan
     $maxRisk = $PlanResult.MaxRisk
     $activePlan = @($plan | Where-Object { -not $_.Skipped })
-    $irrev      = $activePlan | Where-Object { -not $_['Reversible'] }
+    $irrev      = @($activePlan | Where-Object { -not $_['Reversible'] })
     $conflictErrors = @($PlanResult.ConflictErrors)
     if ($conflictErrors.Count -gt 0) {
         $conflictMsg = "CONFLICTOS DETECTADOS EN EL PLAN:`n`n" + ($conflictErrors -join "`n") +
@@ -3933,6 +4009,7 @@ function Invoke-RunspaceWorker {
 	$rs.SessionStateProxy.SetVariable('DOCS_MANOLITO', $DOCS_MANOLITO)
     $rs.SessionStateProxy.SetVariable('MANIFESTDIR',   $script:MANIFESTDIR)
     $rs.SessionStateProxy.SetVariable('MANIFESTPATH',  $script:MANIFESTPATH)
+    $rs.SessionStateProxy.SetVariable('SESSIONMANIFESTPATH', $script:SESSIONMANIFESTPATH)
     $rs.SessionStateProxy.SetVariable('logQueue',      $script:ctx.LogQueue)  # fallback explicito
     $rs.SessionStateProxy.SetVariable('PayloadNames',  $PayloadNames)
     $rs.SessionStateProxy.SetVariable('IsDryRun',      $IsDryRun)
@@ -3956,6 +4033,7 @@ function Invoke-RunspaceWorker {
         $script:ctx.Runtime.IsRollback = $IsRollback
         $script:MANIFESTDIR  = $MANIFESTDIR
         $script:MANIFESTPATH = $MANIFESTPATH
+        $script:SESSIONMANIFESTPATH = $SESSIONMANIFESTPATH
         if ($DoCheckpoint) {
             $script:ctx.LogQueue.Enqueue('LOG:[CHECKPOINT] Creando punto de restauracion del sistema...')
             $cp = Invoke-SafeCheckpoint -Description $CheckpointDesc
@@ -4031,6 +4109,7 @@ function Invoke-RunspaceWorker {
     $ps.Dispose(); $rs.Close(); $rs.Dispose()
 }
 function Invoke-RollbackStack {
+    param([string[]]$OnlyPayloads)
     $stack = $script:ctx.Tracking.RollbackStack
     if ($stack.Count -eq 0) {
         Write-QLog '[ROLLBACK] Pila vacia -- sin entradas que procesar'
@@ -4040,9 +4119,12 @@ function Invoke-RollbackStack {
     $pending = [System.Collections.Generic.List[string]]::new()
     $entries = [System.Collections.Generic.List[object]]::new()
     $item = $null
-    while ($stack.TryPop([ref]$item)) { $entries.Add($item) }
+    $keep = [System.Collections.Generic.List[object]]::new()
+    if ($script:ctx.Runtime.IsDryRun) { $entries.AddRange($stack.ToArray()) }
+    else { while ($stack.TryPop([ref]$item)) { $entries.Add($item) } }
     foreach ($entry in $entries) {
         $pname = $entry.PayloadName
+        if ($OnlyPayloads -and $pname -notin $OnlyPayloads) { $keep.Add($entry); continue }
         $pkey  = $entry.ProviderKey
         $type  = $entry.Type
         switch ($type) {
@@ -4082,6 +4164,7 @@ function Invoke-RollbackStack {
                         $countA++
                     } else {
                         Write-QLog "  [FAIL] Error revirtiendo $pkey"
+                        $keep.Add($entry)
                         if ($res -and $res.PendingAction) {
                             $pending.Add("$pname ($pkey): $($res.PendingAction)")
                             $countB++
@@ -4089,9 +4172,13 @@ function Invoke-RollbackStack {
                     }
                 } catch {
                     Write-QLog "  [FAIL] Excepcion no controlada en $($pkey): $($_.Exception.Message)"
+                    $keep.Add($entry)
                 }
             }
         }
+    }
+    if (-not $script:ctx.Runtime.IsDryRun) {
+        for ($i = $keep.Count - 1; $i -ge 0; $i--) { $stack.Push($keep[$i]) }
     }
     $total = $countA + $countB + $countC
     Write-QLog "[ROLLBACK] Completado: $total entradas procesadas (AUTO=$countA MANUAL=$countB SKIP=$countC)"
@@ -4101,13 +4188,14 @@ function Invoke-RollbackStack {
     }
 }
 function Invoke-RollbackSession {
+    param([string[]]$OnlyPayloads)
     $applied = $script:ctx.Tracking.AppliedPayloads
     if ($applied.Count -eq 0 -and $script:ctx.Tracking.RollbackStack.Count -eq 0) {
         Write-QLog '[ROLLBACK] Sin payloads aplicados en esta sesion'
         return
     }
     Write-QLog "[ROLLBACK] Iniciando rollback -- $($applied.Count) payloads aplicados"
-    Invoke-RollbackStack
+    Invoke-RollbackStack -OnlyPayloads $OnlyPayloads
 }
 function Load-Manifest {
     if (-not (Test-Path $script:MANIFESTPATH)) { return }
