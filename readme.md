@@ -6,7 +6,7 @@
 ██║ ╚═╝ ██║██║  ██║██║ ╚███║╚██████╔╝███████╗██║   ██║   ╚██████╔╝
 ╚═╝     ╚═╝╚═╝  ╚═╝╚═╝  ╚══╝ ╚═════╝ ╚══════╝╚═╝   ╚═╝    ╚═════╝ 
 ──────────────────────────────────────────────────────────────────────
-   . . . Xciter . . . P R E S E N T S . . .  [ MANOLITO v2.9.1 ]
+   . . . Xciter . . . P R E S E N T S . . .  [ MANOLITO v2.9.2 ]
 
 Target OS  : Windows 11 (Build 22000 - 26200+)
 Framework  : PowerShell 5.1 (WPF Async · Runspaces · Dynamic Core)
@@ -21,7 +21,7 @@ Protection : MS Telemetry, Cloud Identity, KMS Hunter, Bloatware
 Manolito ha evolucionado de un script de limpieza a un **Framework de
 Aprovisionamiento totalmente Declarativo** diseñado bajo Zero Trust.
 
-Esta versión 2.9.1 introduce el **Dynamic Core Engine**: un motor
+Esta versión 2.9.2 introduce el **Dynamic Core Engine**: un motor
 completamente reescrito que separa ejecución, validación y estado en
 capas independientes, con detección de hardware en tiempo real,
 rollback milimétrico por sesión y una UI asíncrona que no se congela
@@ -99,7 +99,30 @@ O, si no tienes ni idea, simplemente haz doble clic en el `.bat`.
 > **DRY RUN recomendado antes de DEEP.** Actívalo en la UI antes de lanzar
 > para auditar el plan completo sin modificar el sistema.
 
-//--[ W H A T ' S   N E W   i n   2 . 9 . 1 ]----------------------\
+//--[ W H A T ' S   N E W   i n   2 . 9 . 2 ]----------------------\
+
+**Payloads nuevos**
+
+| Payload | Runlevel | Qué hace |
+|---|---|---|
+| BlockAIAgents | DevEdu | Bloquea agentes de IA, Click to Do y la lectura de la ventana activa |
+| DisableAppsAI | Lite | Quita la IA del Bloc de notas, Paint y el modelo local de Edge |
+| Debloat26H2 | Lite | Quita los extras promocionales de Windows 11 26H2 |
+
+**Correcciones**
+
+- Los payloads que fallan se muestran como FAIL, no como OK.
+- El rollback borra los valores de registro que creó Manolito.
+- El runlevel ROLLBACK revierte la sesión. Antes aplicaba los ajustes.
+- RESTAURAR funciona y cada sesión conserva su propio historial.
+- Simular un rollback ya no vacía la pila de cambios.
+- El estado, los contadores y el botón INICIAR ya no se tapan entre sí.
+
+**Rendimiento**
+
+- El historial ocupa mucho menos al modificar hosts o Active Setup.
+- La lista de aplicaciones preinstaladas se consulta una sola vez por payload.
+- La validación del WAD, la búsqueda de dispositivos y el registro en disco tardan menos.
 
 | Área | v2.8.1 | v2.9.1 |
 |---|---|---|
