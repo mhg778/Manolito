@@ -1,11 +1,11 @@
 {
   "Manifest": {
-    "Version": "2.9.1",
+    "Version": "2.9.2",
     "Author": "Xciter",
     "TargetOS": "Windows 11 (Build 22000+)",
     "Description": "Motor de optimizacion declarativa para Windows 11. Aplica tweaks de rendimiento, seguridad y limpieza de forma reversible mediante un WAD JSON.",
     "BuildTag": "stable",
-    "Date": "2026-07-15",
+    "Date": "2026-12-28",
     "UpdateUrl": "",
     "FallbackUpdateUrl": "",
     "ExpectedSha256": "",
@@ -26,7 +26,9 @@
           "DisableAutoplay",
           "ClassicContextMenu",
           "DisableWidgets",
-          "Win11UpgradeBypass"
+          "Win11UpgradeBypass",
+          "DisableAppsAI",
+          "Debloat26H2"
         ]
       },
       "DevEdu": {
@@ -57,7 +59,8 @@
           "CleanupTemp",
           "AdminTools",
           "DisableAutoBitLocker",
-          "DebloatW11Nuisances"
+          "DebloatW11Nuisances",
+          "BlockAIAgents"
         ]
       },
       "Deep": {
@@ -139,7 +142,10 @@
           "DisableUSBStorage",
           "BlockMSAccountNag",
           "WTGSanPolicy",
-          "SkuSiPolicyBypass"
+          "SkuSiPolicyBypass",
+          "BlockAIAgents",
+          "DisableAppsAI",
+          "Debloat26H2"
         ]
       },
       "NvmeFix": {
@@ -2365,6 +2371,171 @@
           "RestoreValue": "on"
         }
       ]
+    },
+    "BlockAIAgents": {
+      "_meta": {
+        "Label": "Bloquear agentes de IA",
+        "RiskLevel": 2,
+        "Reversible": true,
+        "RequiresReboot": false,
+        "Description": "Bloquea conectores de agentes, busqueda con IA de Configuracion, Click to Do y la lectura del texto de la ventana activa por otras apps. Conectores y busqueda de Configuracion: solo Enterprise y Education.",
+        "ConfirmRequired": false,
+        "WarnOnSelect": false
+      },
+      "Registry": [
+        {
+          "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI",
+          "Name": "ConfigureAgentConnectors",
+          "Type": "DWord",
+          "RestoreValue": 0,
+          "CreateIfMissing": true,
+          "Comment": "Conectores de agentes: 2 = bloqueo forzado (Enterprise/Education)",
+          "TargetValue": 2
+        },
+        {
+          "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI",
+          "Name": "DisableSettingsAgent",
+          "Type": "DWord",
+          "RestoreValue": 0,
+          "CreateIfMissing": true,
+          "Comment": "Busqueda con IA en Configuracion (Enterprise/Education)",
+          "TargetValue": 1
+        },
+        {
+          "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI",
+          "Name": "DisableClickToDo",
+          "Type": "DWord",
+          "RestoreValue": 0,
+          "CreateIfMissing": true,
+          "Comment": "Click to Do para todo el equipo",
+          "TargetValue": 1
+        },
+        {
+          "Path": "HKCU:\\Software\\Policies\\Microsoft\\Windows\\WindowsAI",
+          "Name": "DisableClickToDo",
+          "Type": "DWord",
+          "RestoreValue": 0,
+          "CreateIfMissing": true,
+          "Comment": "Click to Do para el usuario actual",
+          "TargetValue": 1
+        },
+        {
+          "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\AppPrivacy",
+          "Name": "LetAppsAccessForegroundText",
+          "Type": "DWord",
+          "RestoreValue": 0,
+          "CreateIfMissing": true,
+          "Comment": "Lectura del texto de la ventana activa: 2 = denegar siempre",
+          "TargetValue": 2
+        }
+      ]
+    },
+    "DisableAppsAI": {
+      "_meta": {
+        "Label": "Quitar IA de las apps",
+        "RiskLevel": 1,
+        "Reversible": true,
+        "RequiresReboot": false,
+        "Description": "Desactiva la IA del Bloc de notas y de Paint, y elimina el modelo de IA local de Edge.",
+        "ConfirmRequired": false,
+        "WarnOnSelect": false
+      },
+      "Registry": [
+        {
+          "Path": "HKLM:\\SOFTWARE\\Policies\\WindowsNotepad",
+          "Name": "DisableAIFeatures",
+          "Type": "DWord",
+          "RestoreValue": 0,
+          "CreateIfMissing": true,
+          "Comment": "IA del Bloc de notas",
+          "TargetValue": 1
+        },
+        {
+          "Path": "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Paint",
+          "Name": "DisableCocreator",
+          "Type": "DWord",
+          "RestoreValue": 0,
+          "CreateIfMissing": true,
+          "Comment": "Cocreator de Paint",
+          "TargetValue": 1
+        },
+        {
+          "Path": "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Paint",
+          "Name": "DisableGenerativeFill",
+          "Type": "DWord",
+          "RestoreValue": 0,
+          "CreateIfMissing": true,
+          "Comment": "Relleno generativo de Paint",
+          "TargetValue": 1
+        },
+        {
+          "Path": "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Paint",
+          "Name": "DisableImageCreator",
+          "Type": "DWord",
+          "RestoreValue": 0,
+          "CreateIfMissing": true,
+          "Comment": "Image Creator de Paint",
+          "TargetValue": 1
+        },
+        {
+          "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge",
+          "Name": "GenAILocalFoundationalModelSettings",
+          "Type": "DWord",
+          "RestoreValue": 0,
+          "CreateIfMissing": true,
+          "Comment": "Modelo de IA local de Edge: 1 = no descargar y borrar",
+          "TargetValue": 1
+        }
+      ]
+    },
+    "Debloat26H2": {
+      "_meta": {
+        "Label": "Limpiar extras de 26H2",
+        "RiskLevel": 1,
+        "Reversible": true,
+        "RequiresReboot": false,
+        "Description": "Quita la pantalla de Copilot al iniciar sesion, Introduccion, las apps promocionadas al compartir y la precarga del Explorador.",
+        "ConfirmRequired": false,
+        "WarnOnSelect": false
+      },
+      "Registry": [
+        {
+          "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\CloudContent",
+          "Name": "DisableCopilotPinScreen",
+          "Type": "DWord",
+          "RestoreValue": 0,
+          "CreateIfMissing": true,
+          "Comment": "Pantalla de Microsoft 365 Copilot al iniciar sesion",
+          "TargetValue": 1
+        },
+        {
+          "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\CloudContent",
+          "Name": "DisableGetStarted",
+          "Type": "DWord",
+          "RestoreValue": 0,
+          "CreateIfMissing": true,
+          "Comment": "App Introduccion",
+          "TargetValue": 1
+        },
+        {
+          "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\ShareSheet",
+          "Name": "DisableShareAppPromotions",
+          "Type": "DWord",
+          "RestoreValue": 0,
+          "CreateIfMissing": true,
+          "Comment": "Apps promocionadas en el panel Compartir",
+          "TargetValue": 1
+        },
+        {
+          "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Explorer",
+          "Name": "DisableFileExplorerPrelaunch",
+          "Type": "DWord",
+          "RestoreValue": 0,
+          "CreateIfMissing": true,
+          "Comment": "Precarga del Explorador en segundo plano",
+          "TargetValue": 1
+        }
+      ]
     }
   },
   "ProviderAlignment": {
@@ -2513,8 +2684,8 @@
       "ADR": "ADR-MANIFEST-001: diferenciacion explicita entre RollbackDeSesion y ManifestRestore"
     }
   },
-  "SchemaVersion": "2.9.1",
-  "EngineVersion": "2.9.1",
+  "SchemaVersion": "2.9.2",
+  "EngineVersion": "2.9.2",
   "AuditConfig": {
     "RiskKBs": [
       "KB5034763",
