@@ -1,5 +1,5 @@
 <#
-.SYNOPSIS
+.SYNOPSIS 
     Manolito Engine v$($script:ENGINE_VERSION)
 .DESCRIPTION
     Motor de configuracion Windows basado en perfil JSON (WAD).
